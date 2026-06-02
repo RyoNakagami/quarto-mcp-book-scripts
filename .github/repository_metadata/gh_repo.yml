@@ -1,0 +1,14 @@
+meta-data:
+  repository_name: quarto-mcp-book-scripts
+  visibility: public
+  org-name: RyoNakagami
+  tag:
+    - uv
+    - Python
+    - quarto
+    - mcp
+    - book
+  description: |
+    This repository contains scripts and utilities for managing the Quarto MCP book project. It includes tools for automating tasks such as content generation, formatting, and deployment related to the Quarto-based book.
+  homepage: null
+  license: mit
