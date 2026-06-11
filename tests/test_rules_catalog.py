@@ -11,9 +11,11 @@ from textwrap import dedent
 import pytest
 
 from rules_catalog import (
+    CATALOG_VERSION,
     DEFAULT_RULE_ID_PATTERN,
     QmdSource,
     build_catalog,
+    estimate_tokens,
     extract_mcp_blocks,
     extract_tldr_by_rule,
     html_url,
@@ -21,6 +23,7 @@ from rules_catalog import (
     normalize_applies_to,
     normalize_related,
     rule_id_pattern_from_schema,
+    rule_one_liner,
     split_front_matter,
 )
 
@@ -298,7 +301,7 @@ def test_build_catalog_happy_path():
     )
     cat = result.catalog
 
-    assert cat["version"] == "1.0"
+    assert cat["version"] == CATALOG_VERSION
     assert cat["site_url"] == "https://x.io/guide"
     assert cat["generated_at"] is None  # CLI 層で上書きされる前提
     assert result.warnings == []
@@ -531,6 +534,143 @@ def test_build_catalog_related_rules_are_chapter_level_shared():
     expected = [{"id": "PKG-B-001", "type": "contrasts"}]
     assert rules[0]["related_rules"] == expected
     assert rules[1]["related_rules"] == expected
+
+
+# ---------------------------------------------------------------------------
+# estimate_tokens / rule_one_liner
+# ---------------------------------------------------------------------------
+
+
+def test_estimate_tokens_ascii_is_quarter_of_chars():
+    assert estimate_tokens("a" * 40) == 10
+
+
+def test_estimate_tokens_cjk_is_one_per_char():
+    assert estimate_tokens("あ" * 10) == 10
+
+
+def test_estimate_tokens_mixed():
+    # ASCII 8 文字 // 4 = 2, 非 ASCII 4 文字 = 4
+    assert estimate_tokens("abcdefgh" + "あいうえ") == 6
+
+
+def test_rule_one_liner_prefers_tldr_first_line():
+    rule = {
+        "id": "PKG-A-001",
+        "statement": "statement 側",
+        "severity": "required",
+        "tldr": "- **PKG-A-001** (required): tldr 側．\n  続きの行．",
+    }
+    line = rule_one_liner(rule)
+    assert line == "**PKG-A-001** (required): tldr 側．"
+
+
+def test_rule_one_liner_falls_back_to_statement():
+    rule = {
+        "id": "PKG-A-001",
+        "statement": "src layout を使う",
+        "severity": "required",
+        "tldr": "",
+    }
+    assert rule_one_liner(rule) == "**PKG-A-001** (required): src layout を使う"
+
+
+# ---------------------------------------------------------------------------
+# 派生物 (overview_md / digest_md / cheatsheet_md / token_count)
+# ---------------------------------------------------------------------------
+
+
+def test_build_catalog_attaches_overview_md():
+    result = build_catalog([_src("book/pkg/layout.qmd", CHAPTER_QMD)])
+    overview = result.catalog["overview_md"]
+    # required ルールは must/must-not に前載せされる
+    assert "## Must / Must-not" in overview
+    assert "PKG-LAYOUT-001" in overview
+    # 章索引とルーティング表
+    assert "## Chapters" in overview
+    assert "| src-layout |" in overview
+    assert "## File routing" in overview
+    assert "| pyproject.toml |" in overview
+
+
+def test_build_catalog_attaches_chapter_digest():
+    result = build_catalog([_src("book/pkg/layout.qmd", CHAPTER_QMD)])
+    chap = result.catalog["chapters"]["src-layout"]
+    digest = chap["digest_md"]
+    # 全ルールの statement / rationale を含む
+    assert "PKG-LAYOUT-001 — 新規パッケージは src/ layout を採用する" in digest
+    assert "import 漏れを早期検出できる" in digest
+    assert "PKG-LAYOUT-002" in digest
+    # 章レベルの related は 1 度だけ出る
+    assert digest.count("PKG-VERSION-001 (prerequisite)") == 1
+    # block はラベルのみ (中身は read_block で取得するため含めない)
+    assert "blocks: src-layout-example" in digest
+    assert "例コード" not in digest
+    # token_count が付与される
+    assert chap["token_count"] == estimate_tokens(digest)
+    assert chap["token_count"] > 0
+
+
+def test_build_catalog_attaches_cheatsheet_md():
+    result = build_catalog([_src("book/pkg/layout.qmd", CHAPTER_QMD)])
+    cheat = result.catalog["cheatsheet_md"]
+    # phase ごとにグループ化され，両 phase に同じルールが現れる
+    assert "## phase: init" in cheat
+    assert "## phase: packaging" in cheat
+    assert "### required" in cheat
+    assert cheat.count("PKG-LAYOUT-001") == 2
+
+
+def test_build_catalog_attaches_block_token_count():
+    result = build_catalog([_src("book/pkg/layout.qmd", CHAPTER_QMD)])
+    block = result.catalog["mcp_blocks"]["src-layout-example"]
+    assert block["token_count"] == estimate_tokens(block["content"])
+
+
+def test_build_catalog_token_counts_summary():
+    result = build_catalog([_src("book/pkg/layout.qmd", CHAPTER_QMD)])
+    tc = result.catalog["token_counts"]
+    assert tc["overview_md"] == estimate_tokens(result.catalog["overview_md"])
+    assert tc["cheatsheet_md"] == estimate_tokens(result.catalog["cheatsheet_md"])
+
+
+def test_derived_fall_back_to_statement_when_tldr_missing():
+    # TL;DR セクションが無い章でも，overview / cheatsheet から漏れない (statement で代替)
+    qmd = dedent(
+        """\
+        ---
+        title: t
+        slug: s
+        phase: [develop]
+        applies-to:
+          primary: ["src/**"]
+        rules:
+          - id: PKG-A-001
+            statement: statement だけのルール
+            severity: required
+            rationale: y
+        ---
+        ## 本文
+        TL;DR なし
+        """
+    )
+    result = build_catalog([_src("book/a.qmd", qmd)])
+    assert (
+        "**PKG-A-001** (required): statement だけのルール"
+        in result.catalog["overview_md"]
+    )
+    assert (
+        "**PKG-A-001** (required): statement だけのルール"
+        in result.catalog["cheatsheet_md"]
+    )
+
+
+def test_empty_catalog_has_derived_fields():
+    result = build_catalog([])
+    cat = result.catalog
+    assert cat["overview_md"].startswith("# Rules Catalog Overview")
+    assert cat["cheatsheet_md"].startswith("# Cheatsheet")
+    assert set(cat["token_counts"]) == {"overview_md", "cheatsheet_md"}
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 [project]
 name = "quarto-mcp-book-scripts"
-version = "1.0.0"
+version = "1.1.0"
 description = "Quarto book の .qmd から rules-catalog.json を生成・検証するスクリプト群 (MCP catalog 用)"
 readme = "README.md"
 requires-python = ">=3.13"

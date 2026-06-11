@@ -1,0 +1,47 @@
+name: 📝 Test feedback
+description: catalog v1.1 (派生物生成) のテスト結果を報告する
+title: "[FEEDBACK] "
+labels: [feedback]
+assignees: []
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `docs/TESTING_ON_ANOTHER_BOOK.md` の手順で検証した結果を報告してください．
+
+  - type: input
+    attributes:
+      label: 対象 book
+      description: リポジトリ名・章数・ルール数など
+      placeholder: my-book (3 章 / 12 ルール)
+    validations:
+      required: true
+
+  - type: checkboxes
+    attributes:
+      label: 結果
+      options:
+        - label: build が成功した
+        - label: lint が成功した
+        - label: overview_md の内容が妥当だった
+        - label: digest_md の内容が妥当だった
+        - label: cheatsheet_md の内容が妥当だった
+
+  - type: textarea
+    attributes:
+      label: build の token サマリ
+      description: build-rules-catalog.py の "tokens (概算)" 行を貼り付け
+      placeholder: "tokens (概算): overview 190, cheatsheet 128, max chapter digest 206 (src-layout)"
+
+  - type: textarea
+    attributes:
+      label: 気になった点・改善要望
+      description: 生成された markdown の抜粋があると助かります
+      placeholder: overview の must/must-not が多すぎる，など
+
+  - type: textarea
+    attributes:
+      label: エラーが出た場合
+      description: 実行したコマンドと stderr の全文
+      render: shell

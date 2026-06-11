@@ -17,6 +17,27 @@ Quarto book の `.qmd` から MCP catalog (`rules-catalog.json`) を生成・検
 `scripts/` フォールバックで解決する．スキーマ仕様は親リポジトリの
 `RULES_SCHEMA.md` を参照．
 
+## catalog v1.1: 段階的読み込み用の派生物
+
+MCP サーバが progressive disclosure (コア常駐 → 章のオンデマンド展開) を
+O(1) で配信できるよう，build 時に以下を決定的に整形して catalog へ
+事前計算する (LLM 要約は使わない)．
+
+| フィールド | 想定ツール | 内容 | token 予算 (既定) |
+| --- | --- | --- | --- |
+| `overview_md` | `get_overview` | must/must-not 前載せ + 章索引 + ルーティング表 | 4000 |
+| `chapters[slug].digest_md` | `read_chapter` | 章内全ルールの詳細 (block の中身は含めない) | 1500 |
+| `mcp_blocks[label].content` | `read_block` | コード例等 (v1.0 から存在．`token_count` を付与) | 500 |
+| `cheatsheet_md` | `get_cheatsheet` | phase × severity の決定表 | 1000 目安 |
+
+- token 予算は `schema-config.yml` の `constraints` (`overview_max_tokens`
+  等) で上書きできる．超過は lint の warning (ビルドは止めない)．
+- TL;DR が無いルールは `statement` にフォールバックして派生物に含める．
+- v1.0 からフィールド追加のみの後方互換．消費側 (MCP サーバ) は
+  `supported_catalog_versions` に `"1.1"` の追加が必要．
+- 別リポジトリの Quarto book で試す手順は
+  `docs/TESTING_ON_ANOTHER_BOOK.md` を参照．
+
 ## submodule として追加する
 
 ```bash

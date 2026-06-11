@@ -27,7 +27,19 @@ import yaml
 # 定数
 # ---------------------------------------------------------------------------
 
-CATALOG_VERSION = "1.0"
+# 1.1: overview_md / chapters[].digest_md / cheatsheet_md / token_count を追加 (追加のみ・後方互換)
+CATALOG_VERSION = "1.1"
+
+# 派生 markdown の token 予算の既定値．SST は schema-config.yml の constraints で，
+# lint-rules.py が上書きを読む．超過は warning (ビルドは止めない)．
+DEFAULT_TOKEN_BUDGETS = {
+    "overview_max_tokens": 4000,
+    "chapter_digest_max_tokens": 1500,
+    "block_max_tokens": 500,
+}
+
+# cheatsheet / overview で severity を並べる優先順．未知の値は末尾にアルファベット順．
+SEVERITY_ORDER = ["required", "forbidden", "recommended"]
 
 # Rule ID 形式の既定パターン．SST は schema-config.yml の constraints.rule_id_pattern．
 # CLI 層が schema-config から読んで build_catalog に渡すが，
@@ -169,6 +181,201 @@ def rule_id_pattern_from_schema(schema_config_text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 派生 markdown (overview / digest / cheatsheet) の生成 (純粋関数)
+#
+# MCP サーバが get_overview / read_chapter / get_cheatsheet で O(1) 返却できるよう，
+# build 時に決定的に整形して catalog へ事前計算しておく．LLM 要約は使わない．
+# TL;DR が無いルールは statement にフォールバックし，欠落しても漏れない (warning のみ)．
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(text: str) -> int:
+    """token 数の概算．ASCII は ~4 文字/token，非 ASCII (CJK) は ~1 token/文字の経験則．
+
+    budget 検査と応答コスト表示に使う目安であり，正確な tokenizer ではない．
+    """
+    ascii_chars = sum(1 for c in text if c.isascii())
+    return ascii_chars // 4 + (len(text) - ascii_chars)
+
+
+def rule_one_liner(rule: dict) -> str:
+    """overview / cheatsheet 用の 1 行表現．
+
+    TL;DR があればその先頭行 (箇条書き記号は除去)，無ければ
+    statement から同じ形 (**ID** (severity): ...) を組み立てる．
+    """
+    tldr = (rule.get("tldr") or "").strip()
+    if tldr:
+        first = tldr.splitlines()[0].strip()
+        return re.sub(r"^[-*]\s*", "", first)
+    severity = rule.get("severity") or "?"
+    statement = rule.get("statement") or ""
+    return f"**{rule.get('id')}** ({severity}): {statement}"
+
+
+def _severity_sort_key(severity: str | None) -> tuple[int, str]:
+    s = severity or ""
+    if s in SEVERITY_ORDER:
+        return (SEVERITY_ORDER.index(s), s)
+    return (len(SEVERITY_ORDER), s)
+
+
+def render_chapter_digest(chapter: dict, rules: list[dict]) -> str:
+    """1 章ぶんの digest markdown (read_chapter の応答本体) を組み立てる．
+
+    block の中身は含めない (read_block で個別取得) ことで budget 内に収める．
+    """
+    lines: list[str] = [
+        f"# {chapter.get('title') or chapter['slug']} ({chapter['slug']})",
+        "",
+    ]
+
+    applies = chapter.get("applies_to", {})
+    meta: list[str] = []
+    if chapter.get("phase"):
+        meta.append(f"- phase: {', '.join(chapter['phase'])}")
+    if applies.get("primary"):
+        meta.append(f"- applies-to (primary): {', '.join(applies['primary'])}")
+    if applies.get("contextual"):
+        meta.append(f"- applies-to (contextual): {', '.join(applies['contextual'])}")
+    if chapter.get("rule_type"):
+        meta.append(f"- rule-type: {chapter['rule_type']}")
+    # related-rules は章レベル共有なので先頭ルールから 1 度だけ出す
+    if rules and rules[0].get("related_rules"):
+        rels = ", ".join(
+            f"{rel.get('id')} ({rel.get('type')})" for rel in rules[0]["related_rules"]
+        )
+        meta.append(f"- related: {rels}")
+    if chapter.get("url"):
+        meta.append(f"- url: {chapter['url']}")
+    lines += meta + ["", "## Rules", ""]
+
+    for r in rules:
+        lines.append(f"### {r['id']} — {r.get('statement') or ''}")
+        lines.append("")
+        lines.append(f"- severity: {r.get('severity')} / maturity: {r.get('maturity')}")
+        if (r.get("rationale") or "").strip():
+            lines.append(f"- rationale: {r['rationale'].strip()}")
+        for exc in r.get("exceptions", []):
+            ref = f" (ref: {exc.get('ref_rule')})" if exc.get("ref_rule") else ""
+            lines.append(f"- exception: {exc.get('condition')}{ref}")
+        if r.get("mcp_block_labels"):
+            lines.append(f"- blocks: {', '.join(r['mcp_block_labels'])}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_overview(catalog: dict) -> str:
+    """catalog 全体の overview markdown (get_overview の応答本体) を組み立てる．
+
+    must/must-not (required・forbidden) の 1 行表現を前載せし，
+    章索引とファイルルーティング表 (phase_inference) を続ける．
+    """
+    rules = catalog.get("rules", [])
+    chapters = catalog.get("chapters", {})
+
+    lines: list[str] = [
+        "# Rules Catalog Overview",
+        "",
+        f"{len(rules)} rules / {len(chapters)} chapters．"
+        "詳細は read_chapter(slug)，コード例は read_block(label) で取得する．",
+        "",
+    ]
+    if catalog.get("phases"):
+        lines.append(f"- phases: {', '.join(catalog['phases'])}")
+    if catalog.get("categories"):
+        lines.append(f"- categories: {', '.join(catalog['categories'])}")
+    lines.append("")
+
+    musts = [r for r in rules if r.get("severity") in ("required", "forbidden")]
+    if musts:
+        lines += ["## Must / Must-not", ""]
+        for r in sorted(
+            musts, key=lambda r: (_severity_sort_key(r.get("severity")), r["id"])
+        ):
+            lines.append(f"- {rule_one_liner(r)} (章: {r['chapter_slug']})")
+        lines.append("")
+
+    if chapters:
+        rule_ids_by_chapter: dict[str, list[str]] = {}
+        for r in rules:
+            rule_ids_by_chapter.setdefault(r["chapter_slug"], []).append(r["id"])
+        lines += [
+            "## Chapters",
+            "",
+            "| slug | title | phase | rules |",
+            "| --- | --- | --- | --- |",
+        ]
+        for slug, ch in chapters.items():
+            lines.append(
+                f"| {slug} | {ch.get('title') or ''} "
+                f"| {', '.join(ch.get('phase', []))} "
+                f"| {', '.join(rule_ids_by_chapter.get(slug, []))} |"
+            )
+        lines.append("")
+
+    if catalog.get("phase_inference"):
+        lines += [
+            "## File routing (glob → phase)",
+            "",
+            "| glob | phase |",
+            "| --- | --- |",
+        ]
+        for glob, phases in catalog["phase_inference"].items():
+            lines.append(f"| {glob} | {', '.join(phases)} |")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_cheatsheet(catalog: dict) -> str:
+    """phase × severity の決定表 markdown (get_cheatsheet の応答本体) を組み立てる．"""
+    rules = catalog.get("rules", [])
+    lines: list[str] = ["# Cheatsheet", ""]
+
+    by_phase: dict[str, list[dict]] = {}
+    for r in rules:
+        for p in r.get("phase", []):
+            by_phase.setdefault(p, []).append(r)
+
+    for phase in sorted(by_phase):
+        lines += [f"## phase: {phase}", ""]
+        by_severity: dict[str, list[dict]] = {}
+        for r in by_phase[phase]:
+            by_severity.setdefault(r.get("severity") or "?", []).append(r)
+        for severity in sorted(by_severity, key=_severity_sort_key):
+            lines += [f"### {severity}", ""]
+            for r in sorted(by_severity[severity], key=lambda r: r["id"]):
+                lines.append(f"- {rule_one_liner(r)} (章: {r['chapter_slug']})")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def attach_derived(catalog: dict) -> None:
+    """派生 markdown と token 概算を catalog に書き込む (build_catalog の最終段)．"""
+    rules_by_chapter: dict[str, list[dict]] = {}
+    for r in catalog["rules"]:
+        rules_by_chapter.setdefault(r["chapter_slug"], []).append(r)
+
+    for slug, ch in catalog["chapters"].items():
+        digest = render_chapter_digest(ch, rules_by_chapter.get(slug, []))
+        ch["digest_md"] = digest
+        ch["token_count"] = estimate_tokens(digest)
+
+    for block in catalog["mcp_blocks"].values():
+        block["token_count"] = estimate_tokens(block["content"])
+
+    catalog["overview_md"] = render_overview(catalog)
+    catalog["cheatsheet_md"] = render_cheatsheet(catalog)
+    catalog["token_counts"] = {
+        "overview_md": estimate_tokens(catalog["overview_md"]),
+        "cheatsheet_md": estimate_tokens(catalog["cheatsheet_md"]),
+    }
+
+
+# ---------------------------------------------------------------------------
 # catalog 組み立て (純粋関数)
 # ---------------------------------------------------------------------------
 
@@ -203,6 +410,10 @@ def empty_catalog(site_url: str) -> dict:
         "phase_inference": {},  # glob -> [phase]
         "phases": [],
         "categories": [],
+        # 派生物 (attach_derived が build の最終段で上書きする)
+        "overview_md": "",  # get_overview 用 (~4k tokens)
+        "cheatsheet_md": "",  # get_cheatsheet 用 (~1k tokens)
+        "token_counts": {},  # {"overview_md": n, "cheatsheet_md": n}
     }
 
 
@@ -335,6 +546,8 @@ def build_catalog(
     catalog["phase_inference"] = {
         k: sorted(v) for k, v in sorted(phase_inference.items())
     }
+
+    attach_derived(catalog)
 
     return BuildResult(catalog=catalog, warnings=warnings)
 

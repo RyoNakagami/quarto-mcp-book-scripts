@@ -26,7 +26,11 @@ import yaml
 # scripts/ を import パスに追加 (post-render フックは任意の cwd から呼ばれうる)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rules_catalog import resolve_schema_config  # noqa: E402
+from rules_catalog import (  # noqa: E402
+    DEFAULT_TOKEN_BUDGETS,
+    estimate_tokens,
+    resolve_schema_config,
+)
 
 # SST (schema-config.yml) の場所．リポジトリルートを優先し scripts/ にフォールバック．
 SCHEMA_CONFIG = resolve_schema_config(Path(__file__))
@@ -228,6 +232,64 @@ def check_mcp_blocks(catalog: dict, rep: Report) -> None:
                 rep.error(where, f"mcp_block_labels の {label!r} が mcp_blocks に不在")
 
 
+def check_token_budgets(catalog: dict, schema: dict, rep: Report) -> None:
+    """派生 markdown の token 予算検査 (catalog v1.1)．全て warning (ビルドは止めない)．
+
+    予算は schema-config.yml の constraints で上書きでき，無ければ既定値を使う．
+    """
+    constraints = schema.get("constraints", {}) or {}
+    budgets = {
+        k: constraints.get(k, default) for k, default in DEFAULT_TOKEN_BUDGETS.items()
+    }
+
+    overview = catalog.get("overview_md", "")
+    if not overview:
+        rep.warn(
+            "catalog",
+            "overview_md が無い (catalog v1.0? build-rules-catalog.py を再実行)",
+        )
+        return
+
+    n = estimate_tokens(overview)
+    if n > budgets["overview_max_tokens"]:
+        rep.warn(
+            "catalog",
+            f"overview_md が予算超過 ({n} > {budgets['overview_max_tokens']} tokens)"
+            "．must/must-not の絞り込みか章分割を検討",
+        )
+
+    for slug, ch in catalog.get("chapters", {}).items():
+        n = estimate_tokens(ch.get("digest_md", ""))
+        if n > budgets["chapter_digest_max_tokens"]:
+            rep.warn(
+                f"chapter {slug}",
+                f"digest_md が予算超過 ({n} > "
+                f"{budgets['chapter_digest_max_tokens']} tokens)．章分割を検討",
+            )
+
+    for label, b in catalog.get("mcp_blocks", {}).items():
+        n = estimate_tokens(b.get("content", ""))
+        if n > budgets["block_max_tokens"]:
+            rep.warn(
+                f"block {label}",
+                f"content が予算超過 ({n} > {budgets['block_max_tokens']} tokens)",
+            )
+
+
+def check_block_coverage(catalog: dict, rep: Report) -> None:
+    """block を 1 つも持たないルールの検出 (warning)．
+
+    block は read_block で展開できる「中身」の単位なので，無いルールは
+    検索結果から先へ深掘りできない行き止まりになる．
+    """
+    for r in catalog.get("rules", []):
+        if not r.get("mcp_block_labels"):
+            rep.warn(
+                f"rule {r.get('id')} (章 {r.get('chapter_slug')})",
+                "allowed-mcp-read block が無い (read_block で深掘りできない)",
+            )
+
+
 def check_catalog_meta(catalog: dict, rep: Report) -> None:
     if not catalog.get("rules"):
         rep.warn("catalog", "ルールが 0 件 (移行未着手の可能性)")
@@ -269,6 +331,8 @@ def main() -> int:
     check_tldr(catalog, schema, rep)
     check_slugs(catalog, schema, rep)
     check_mcp_blocks(catalog, rep)
+    check_token_budgets(catalog, schema, rep)
+    check_block_coverage(catalog, rep)
 
     code = rep.print_and_exit()
     if code == 0 and not rep.warnings:

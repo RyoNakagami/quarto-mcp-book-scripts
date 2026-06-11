@@ -83,6 +83,19 @@ def build() -> int:
         f"across {len(catalog['chapters'])} chapters"
     )
     print(f"site_url: {site_url or '(未設定)'}")
+
+    # token 計測サマリ (budget 検査は lint-rules.py が行う)
+    tc = catalog.get("token_counts", {})
+    chapters = catalog.get("chapters", {})
+    chapter_note = "-"
+    if chapters:
+        max_slug = max(chapters, key=lambda s: chapters[s].get("token_count", 0))
+        chapter_note = f"{chapters[max_slug]['token_count']} ({max_slug})"
+    print(
+        f"tokens (概算): overview {tc.get('overview_md', 0)}, "
+        f"cheatsheet {tc.get('cheatsheet_md', 0)}, "
+        f"max chapter digest {chapter_note}"
+    )
     return 0
 
 
